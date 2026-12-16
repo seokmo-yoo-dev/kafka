@@ -495,7 +495,7 @@ public class BrokerLifecycleManager {
         if (logger.isDebugEnabled()) {
             logger.debug("Sending broker registration {}", data);
         }
-        channelManager.sendRequest(new BrokerRegistrationRequest.Builder(data),
+        channelManager.sendRequest(new BrokerRegistrationRequest.Builder(data, config.unstableApiVersionsEnabled()),
                 new BrokerRegistrationResponseHandler());
         communicationInFlight = true;
     }
@@ -577,7 +577,7 @@ public class BrokerLifecycleManager {
             logger.trace("Sending broker heartbeat {}", data);
         }
         BrokerHeartbeatResponseHandler handler = new BrokerHeartbeatResponseHandler(offlineDirs.keySet());
-        channelManager.sendRequest(new BrokerHeartbeatRequest.Builder(data), handler);
+        channelManager.sendRequest(new BrokerHeartbeatRequest.Builder(data, config.unstableApiVersionsEnabled()), handler);
         communicationInFlight = true;
     }
 
@@ -651,7 +651,7 @@ public class BrokerLifecycleManager {
                                 // Now that the broker has caught up with the latest metadata, the configuration should
                                 // be up to date, so we can retrieve the cordoned log dirs to include them in the
                                 // next heartbeat request
-                                cordonedLogDirs = config.cordonedLogDirs().stream()
+                                cordonedLogDirs = config.absoluteCordonedLogDirs().stream()
                                     .flatMap(logDir -> Optional.ofNullable(logDirs.get(logDir)).stream())
                                     .collect(Collectors.toSet());
                             } else {

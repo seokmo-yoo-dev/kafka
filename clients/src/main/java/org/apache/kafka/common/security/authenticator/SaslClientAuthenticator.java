@@ -19,13 +19,13 @@ package org.apache.kafka.common.security.authenticator;
 import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.clients.NetworkClient;
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.config.SaslConfigs;
 import org.apache.kafka.common.errors.IllegalSaslStateException;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
 import org.apache.kafka.common.errors.UnsupportedSaslMechanismException;
 import org.apache.kafka.common.internals.SecurityManagerCompatibility;
 import org.apache.kafka.common.message.ApiVersionsResponseData.ApiVersion;
-import org.apache.kafka.common.message.RequestHeaderData;
 import org.apache.kafka.common.message.SaslAuthenticateRequestData;
 import org.apache.kafka.common.message.SaslHandshakeRequestData;
 import org.apache.kafka.common.network.Authenticator;
@@ -49,6 +49,9 @@ import org.apache.kafka.common.security.auth.AuthenticateCallbackHandler;
 import org.apache.kafka.common.security.auth.KafkaPrincipal;
 import org.apache.kafka.common.security.auth.KafkaPrincipalSerde;
 import org.apache.kafka.common.security.kerberos.KerberosError;
+import org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule;
+import org.apache.kafka.common.security.oauthbearer.internals.OAuthBearerSaslClient;
+import org.apache.kafka.common.security.oauthbearer.internals.OAuthBearerSaslClientProvider;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.LogContext;
@@ -60,6 +63,8 @@ import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.security.Principal;
+import java.security.Provider;
+import java.security.Security;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -142,6 +147,7 @@ public class SaslClientAuthenticator implements Authenticator {
     private final String servicePrincipal;
     private final String host;
     private final String node;
+    private final Uuid clientInstanceId;
     private final String mechanism;
     private final TransportLayer transportLayer;
     private final SaslClient saslClient;
@@ -173,6 +179,7 @@ public class SaslClientAuthenticator implements Authenticator {
     public SaslClientAuthenticator(Map<String, ?> configs,
                                    AuthenticateCallbackHandler callbackHandler,
                                    String node,
+                                   Uuid clientInstanceId,
                                    Subject subject,
                                    String servicePrincipal,
                                    String host,
@@ -181,6 +188,7 @@ public class SaslClientAuthenticator implements Authenticator {
                                    Time time,
                                    LogContext logContext) {
         this.node = node;
+        this.clientInstanceId = clientInstanceId;
         this.subject = subject;
         this.callbackHandler = callbackHandler;
         this.host = host;
@@ -218,7 +226,10 @@ public class SaslClientAuthenticator implements Authenticator {
                 String[] mechs = {mechanism};
                 log.debug("Creating SaslClient: client={};service={};serviceHostname={};mechs={}",
                     clientPrincipalName, servicePrincipal, host, Arrays.toString(mechs));
-                SaslClient retvalSaslClient = Sasl.createSaslClient(mechs, clientPrincipalName, servicePrincipal, host, configs, callbackHandler);
+                SaslClient retvalSaslClient = useLocalFactory()
+                    ? new OAuthBearerSaslClient.OAuthBearerSaslClientFactory().createSaslClient(mechs, clientPrincipalName,
+                        servicePrincipal, host, configs, callbackHandler)
+                    : Sasl.createSaslClient(mechs, clientPrincipalName, servicePrincipal, host, configs, callbackHandler);
                 if (retvalSaslClient == null) {
                     throw new SaslAuthenticationException("Failed to create SaslClient with mechanism " + mechanism);
                 }
@@ -230,6 +241,22 @@ public class SaslClientAuthenticator implements Authenticator {
     }
 
     /**
+     * Security.addProvider keeps the first provider with a given name, so when Kafka is loaded by several class loaders
+     * the registered OAUTHBEARER provider may belong to another one, which cannot use this callback handler.
+     */
+    private boolean useLocalFactory() {
+        if (!OAuthBearerLoginModule.OAUTHBEARER_MECHANISM.equals(mechanism) || isDisabledByJdk(mechanism))
+            return false;
+        Provider[] providers = Security.getProviders("SaslClientFactory." + mechanism);
+        return providers != null && OAuthBearerSaslClientProvider.NAME.equals(providers[0].getName());
+    }
+
+    private static boolean isDisabledByJdk(String mechanism) {
+        String disabled = Security.getProperty("jdk.sasl.disabledMechanisms");
+        return disabled != null && Arrays.stream(disabled.split(",")).map(String::trim).anyMatch(mechanism::equals);
+    }
+
+    /**
      * Sends an empty message to the server to initiate the authentication process. It then evaluates server challenges
      * via `SaslClient.evaluateChallenge` and returns client responses until authentication succeeds or fails.
      *
@@ -237,6 +264,7 @@ public class SaslClientAuthenticator implements Authenticator {
      * followed by N bytes representing the opaque payload.
      */
     @SuppressWarnings("fallthrough")
+    @Override
     public void authenticate() throws IOException {
         if (netOutBuffer != null && !flushNetOutBufferAndUpdateInterestOps())
             return;
@@ -372,14 +400,12 @@ public class SaslClientAuthenticator implements Authenticator {
 
     private RequestHeader nextRequestHeader(ApiKeys apiKey, short version) {
         String clientId = (String) configs.get(CommonClientConfigs.CLIENT_ID_CONFIG);
-        short requestApiKey = apiKey.id;
         currentRequestHeader = new RequestHeader(
-            new RequestHeaderData().
-                setRequestApiKey(requestApiKey).
-                setRequestApiVersion(version).
-                setClientId(clientId).
-                setCorrelationId(nextCorrelationId()),
-            apiKey.requestHeaderVersion(version));
+            apiKey,
+            version,
+            clientId,
+            clientInstanceId,
+            nextCorrelationId());
         return currentRequestHeader;
     }
 
@@ -484,6 +510,7 @@ public class SaslClientAuthenticator implements Authenticator {
         return serverPacket;
     }
 
+    @Override
     public KafkaPrincipal principal() {
         return new KafkaPrincipal(KafkaPrincipal.USER_TYPE, clientPrincipalName);
     }
